@@ -176,6 +176,17 @@ def _cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
     return {"action": "rollback", "rollback": decision.to_dict()}
 
 
+def _cmd_promote(args: argparse.Namespace) -> dict[str, Any]:
+    svc, _ = _create_service(args.db, args.policy)
+    promotion = svc.promote_canary(
+        edition_id=args.edition_id,
+        expected_lock_version=args.lock_version,
+        canary_ratio=float(args.canary_ratio),
+        notes=args.notes,
+    )
+    return {"action": "promote", "promotion": promotion.to_dict()}
+
+
 def _cmd_rewrite(args: argparse.Namespace) -> dict[str, Any]:
     svc, _ = _create_service(args.db, args.policy)
     if args.seed:
@@ -220,6 +231,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--lock-version", type=int, required=True)
     p_rb.add_argument("--reason", default="cli_manual_rollback")
 
+    p_pr = sub.add_parser("promote", help="Promote a healthy canary to baseline (atomic handover)")
+    p_pr.add_argument("--edition-id", required=True)
+    p_pr.add_argument("--lock-version", type=int, default=None, help="Defaults to the current lock version")
+    p_pr.add_argument("--canary-ratio", type=float, default=1.0)
+    p_pr.add_argument("--notes", default="")
+
     p_rw = sub.add_parser("rewrite", help="Rewrite a single bearing procurement query")
     p_rw.add_argument("--query", required=True)
     p_rw.add_argument("--tenant", default="plant-default")
@@ -239,6 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "degraded": _cmd_degraded,
         "publish": _cmd_publish,
         "rollback": _cmd_rollback,
+        "promote": _cmd_promote,
         "rewrite": _cmd_rewrite,
     }
     try:

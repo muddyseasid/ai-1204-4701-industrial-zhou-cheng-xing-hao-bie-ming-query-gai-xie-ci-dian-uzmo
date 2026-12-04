@@ -12,7 +12,7 @@ from bearing_query_hub.core.lexicon_db import (
     load_policy_config,
     utc_now_iso,
 )
-from bearing_query_hub.edition_gate.contracts import EditionRecord
+from bearing_query_hub.edition_gate.contracts import EditionRecord, PromotionResult
 from bearing_query_hub.edition_gate.service import EditionGateService
 from bearing_query_hub.intent_scorer.service import IntentScorerService
 from bearing_query_hub.iso_parser.service import IsoParserService
@@ -79,7 +79,8 @@ class QueryLedgerService:
         expected_lock_version: int | None = None,
     ) -> EditionRecord:
         """Publish or update a lexicon edition and propagate invalidation to downstream cache."""
-        return self.edition_gate.publish_edition(
+        prior = self.edition_gate.get_edition(edition_id)
+        record = self.edition_gate.publish_edition(
             edition_id=edition_id,
             status=status,
             effective_start=effective_start,
@@ -88,6 +89,38 @@ class QueryLedgerService:
             aliases=aliases,
             notes=notes,
             expected_lock_version=expected_lock_version,
+        )
+        if prior is not None and prior.fingerprint != record.fingerprint:
+            # Revision changed fingerprint; telemetry recorded against the old revision can
+            # no longer describe these alias rules and must not vote in the new guardrail.
+            self.db.purge_stale_telemetry(edition_id, record.fingerprint)
+        return record
+
+    def evaluate_and_maybe_rollback(self, edition_id: str) -> RollbackDecision:
+        """Evaluate canary health and, on a confirmed breach, roll back to its in-window baseline."""
+        return self.rollback_guard.evaluate_canary_health(edition_id)
+
+    def promote_canary(
+        self,
+        edition_id: str,
+        expected_lock_version: int | None = None,
+        canary_ratio: float = 1.0,
+        notes: str = "",
+    ) -> PromotionResult:
+        """Promote a healthy canary to baseline, atomically retiring its overlapped baselines.
+
+        The handover runs in one SQLite transaction so the window never exposes two active
+        editions; if the canary is stale it is rejected and the old baseline keeps serving.
+        """
+        edition = self.edition_gate.get_edition(edition_id)
+        if edition is None:
+            raise KeyError(f"Edition not found: {edition_id}")
+        lock_version = edition.lock_version if expected_lock_version is None else expected_lock_version
+        return self.edition_gate.promote_canary(
+            edition_id=edition_id,
+            expected_lock_version=lock_version,
+            canary_ratio=canary_ratio,
+            notes=notes,
         )
 
     def rollback_edition(
@@ -147,6 +180,7 @@ class QueryLedgerService:
             is_ood = bool(cached["is_ood"])
             self.db.record_telemetry(
                 edition_id=edition.edition_id,
+                edition_fingerprint=edition.fingerprint,
                 query_id=query_id,
                 is_ood=is_ood,
                 has_error=False,
@@ -161,6 +195,7 @@ class QueryLedgerService:
                 query_id=query_id,
                 scoring=scoring,
                 has_error=False,
+                edition_fingerprint=edition.fingerprint,
             )
             decision = scoring.decision
             top_cand = scoring.top_candidate
@@ -231,6 +266,10 @@ class QueryLedgerService:
             created_at=created_at,
         )
         self.db.write_audit_receipt(receipt_to_db_record(receipt))
+        if edition.status == "canary":
+            # Live rewrite traffic fed the canary's guardrail: evaluate the fuse immediately so
+            # a breach in production rewrites rolls back without a separate operator action.
+            self.rollback_guard.evaluate_canary_health(edition.edition_id)
         return receipt
 
     def list_receipts(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -245,14 +284,21 @@ class QueryLedgerService:
         editions = self.db.list_editions()
         propagation = self.db.list_propagation_events(limit=200)
         cache_by_ed: dict[str, list[dict[str, Any]]] = {}
+        telemetry_by_ed: dict[str, list[dict[str, Any]]] = {}
         with self.db.readonly() as conn:
             for row in conn.execute("SELECT * FROM rewrite_cache").fetchall():
                 item = dict(row)
                 cache_by_ed.setdefault(str(item["edition_id"]), []).append(item)
+            for row in conn.execute(
+                "SELECT edition_id, edition_fingerprint FROM telemetry_events"
+            ).fetchall():
+                item = dict(row)
+                telemetry_by_ed.setdefault(str(item["edition_id"]), []).append(item)
         return verify_ledger_state(
             receipt_rows=receipts,
             editions=editions,
             cache_rows_by_edition=cache_by_ed,
             current_config_hash=self.config_hash,
             propagation_rows=propagation,
+            telemetry_rows_by_edition=telemetry_by_ed,
         )

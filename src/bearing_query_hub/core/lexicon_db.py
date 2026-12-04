@@ -87,6 +87,7 @@ def load_policy_config(path: str | Path | None = None) -> dict[str, Any]:
             "max_ood_rate": 0.35,
             "max_error_rate": 0.12,
             "min_sample_window": 4,
+            "breach_probability_threshold": 0.80,
             "cache_ttl_seconds": 3600,
         },
     }
@@ -193,6 +194,7 @@ class LexiconDatabase:
                 CREATE TABLE IF NOT EXISTS telemetry_events (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     edition_id TEXT NOT NULL,
+                    edition_fingerprint TEXT NOT NULL DEFAULT '',
                     query_id TEXT NOT NULL,
                     is_ood INTEGER NOT NULL DEFAULT 0,
                     has_error INTEGER NOT NULL DEFAULT 0,
@@ -232,8 +234,25 @@ class LexiconDatabase:
                 );
                 """
             )
+            self._migrate_telemetry_fingerprint(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate_telemetry_fingerprint(conn: sqlite3.Connection) -> None:
+        """Add fingerprint binding to pre-existing telemetry tables (legacy rows bind to '')."""
+        columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(telemetry_events)").fetchall()
+        }
+        if "edition_fingerprint" not in columns:
+            conn.execute(
+                "ALTER TABLE telemetry_events ADD COLUMN edition_fingerprint TEXT NOT NULL DEFAULT ''"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_telemetry_edition_fp "
+            "ON telemetry_events(edition_id, edition_fingerprint)"
+        )
 
     def upsert_edition(
         self,
@@ -338,6 +357,35 @@ class LexiconDatabase:
                 )
         return self.get_edition(edition_id)  # type: ignore[return-value]
 
+    def _compute_transition_fingerprint(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        new_status: str,
+        canary_ratio: float | None,
+        notes: str | None,
+    ) -> tuple[float, str, str, str]:
+        aliases = [
+            dict(a)
+            for a in conn.execute(
+                "SELECT alias_code, target_code, brand, weight, rule_type FROM alias_mappings WHERE edition_id = ?",
+                (str(row["edition_id"]),),
+            ).fetchall()
+        ]
+        next_ratio = float(row["canary_ratio"]) if canary_ratio is None else float(canary_ratio)
+        next_notes = str(row["notes"]) if notes is None else notes
+        next_version = int(row["lock_version"]) + 1
+        fingerprint = compute_edition_fingerprint(
+            str(row["edition_id"]),
+            new_status,
+            str(row["effective_start"]),
+            str(row["effective_end"]),
+            next_ratio,
+            next_version,
+            aliases,
+        )
+        return next_ratio, next_notes, next_version, fingerprint
+
     def update_edition_status(
         self,
         edition_id: str,
@@ -360,24 +408,8 @@ class LexiconDatabase:
                 raise OptimisticLockError(
                     f"Stale lock_version={expected_lock_version} for {edition_id}; current={current_version}"
                 )
-            aliases = [
-                dict(a)
-                for a in conn.execute(
-                    "SELECT alias_code, target_code, brand, weight, rule_type FROM alias_mappings WHERE edition_id = ?",
-                    (edition_id,),
-                ).fetchall()
-            ]
-            next_ratio = float(row["canary_ratio"]) if canary_ratio is None else float(canary_ratio)
-            next_notes = str(row["notes"]) if notes is None else notes
-            next_version = current_version + 1
-            fingerprint = compute_edition_fingerprint(
-                edition_id,
-                new_status,
-                str(row["effective_start"]),
-                str(row["effective_end"]),
-                next_ratio,
-                next_version,
-                aliases,
+            next_ratio, next_notes, next_version, fingerprint = self._compute_transition_fingerprint(
+                conn, row, new_status, canary_ratio, notes
             )
             cursor = conn.execute(
                 """
@@ -399,6 +431,91 @@ class LexiconDatabase:
             )
             if cursor.rowcount != 1:
                 raise OptimisticLockError(f"Concurrent modification detected on edition {edition_id}")
+        return self.get_edition(edition_id)  # type: ignore[return-value]
+
+    def promote_edition_atomically(
+        self,
+        edition_id: str,
+        expected_lock_version: int,
+        retire_overlapping_baseline_ids: tuple[str, ...],
+        canary_ratio: float = 1.0,
+        notes: str | None = None,
+        adopt_window: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Promote a canary to baseline and retire its in-window baselines in one transaction.
+
+        The whole handover commits atomically: either the canary becomes the sole `active`
+        edition for its window and the overlapped baselines become `rolled_back`, or nothing
+        changes. A concurrent stale lock aborts the entire handover, leaving the previous
+        baseline intact rather than leaving a half-switched (dual-active) state.
+
+        When ``adopt_window`` is supplied the promoted edition takes over that window, so
+        replacing a broad baseline with a narrower canary does not leave uncovered gaps.
+        """
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM lexicon_editions WHERE edition_id = ?",
+                (edition_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Edition {edition_id} not found")
+            current_version = int(row["lock_version"])
+            if expected_lock_version != current_version:
+                raise OptimisticLockError(
+                    f"Stale lock_version={expected_lock_version} for {edition_id}; current={current_version}"
+                )
+            next_start = str(row["effective_start"]) if adopt_window is None else adopt_window[0]
+            next_end = str(row["effective_end"]) if adopt_window is None else adopt_window[1]
+            aliases = [
+                dict(a)
+                for a in conn.execute(
+                    "SELECT alias_code, target_code, brand, weight, rule_type FROM alias_mappings WHERE edition_id = ?",
+                    (edition_id,),
+                ).fetchall()
+            ]
+            next_ratio = float(canary_ratio)
+            next_notes = str(row["notes"]) if notes is None else notes
+            next_version = current_version + 1
+            fingerprint = compute_edition_fingerprint(
+                edition_id, "active", next_start, next_end, next_ratio, next_version, aliases
+            )
+            cursor = conn.execute(
+                """
+                UPDATE lexicon_editions
+                SET status = 'active', effective_start = ?, effective_end = ?, canary_ratio = ?,
+                    lock_version = ?, fingerprint = ?, notes = ?, updated_at = ?
+                WHERE edition_id = ? AND lock_version = ?
+                """,
+                (next_start, next_end, next_ratio, next_version, fingerprint, next_notes, now, edition_id, current_version),
+            )
+            if cursor.rowcount != 1:
+                raise OptimisticLockError(f"Concurrent modification detected on edition {edition_id}")
+            for baseline_id in retire_overlapping_baseline_ids:
+                if baseline_id == edition_id:
+                    continue
+                base_row = conn.execute(
+                    "SELECT * FROM lexicon_editions WHERE edition_id = ?",
+                    (baseline_id,),
+                ).fetchone()
+                if base_row is None:
+                    continue
+                _, base_notes, base_version, base_fp = self._compute_transition_fingerprint(
+                    conn, base_row, "rolled_back", 0.0, f"retired_by_promotion:{edition_id}"
+                )
+                base_cursor = conn.execute(
+                    """
+                    UPDATE lexicon_editions
+                    SET status = 'rolled_back', canary_ratio = 0.0, lock_version = ?, fingerprint = ?,
+                        notes = ?, updated_at = ?
+                    WHERE edition_id = ? AND lock_version = ?
+                    """,
+                    (base_version, base_fp, base_notes, now, baseline_id, int(base_row["lock_version"])),
+                )
+                if base_cursor.rowcount != 1:
+                    raise OptimisticLockError(
+                        f"Concurrent modification detected on baseline {baseline_id} during promotion"
+                    )
         return self.get_edition(edition_id)  # type: ignore[return-value]
 
     def get_edition(self, edition_id: str) -> dict[str, Any] | None:
@@ -539,16 +656,26 @@ class LexiconDatabase:
         is_ood: bool,
         has_error: bool,
         calibrated_confidence: float,
+        edition_fingerprint: str | None = None,
     ) -> None:
+        """Record a scoring observation bound to the exact edition fingerprint it was observed under."""
         with self.transaction() as conn:
+            if edition_fingerprint is None:
+                row = conn.execute(
+                    "SELECT fingerprint FROM lexicon_editions WHERE edition_id = ?",
+                    (edition_id,),
+                ).fetchone()
+                edition_fingerprint = str(row["fingerprint"]) if row is not None else ""
             conn.execute(
                 """
                 INSERT INTO telemetry_events (
-                    edition_id, query_id, is_ood, has_error, calibrated_confidence, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    edition_id, edition_fingerprint, query_id, is_ood, has_error,
+                    calibrated_confidence, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     edition_id,
+                    str(edition_fingerprint),
                     query_id,
                     1 if is_ood else 0,
                     1 if has_error else 0,
@@ -557,19 +684,58 @@ class LexiconDatabase:
                 ),
             )
 
-    def list_telemetry(self, edition_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    def list_telemetry(
+        self,
+        edition_id: str,
+        limit: int = 100,
+        edition_fingerprint: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List telemetry for an edition, optionally restricted to a single fingerprint revision."""
         with self.readonly() as conn:
-            rows = conn.execute(
-                """
-                SELECT event_id, edition_id, query_id, is_ood, has_error, calibrated_confidence, recorded_at
-                FROM telemetry_events
-                WHERE edition_id = ?
-                ORDER BY event_id DESC
-                LIMIT ?
-                """,
-                (edition_id, int(limit)),
-            ).fetchall()
+            if edition_fingerprint is None:
+                rows = conn.execute(
+                    """
+                    SELECT event_id, edition_id, edition_fingerprint, query_id, is_ood, has_error,
+                           calibrated_confidence, recorded_at
+                    FROM telemetry_events
+                    WHERE edition_id = ?
+                    ORDER BY event_id DESC
+                    LIMIT ?
+                    """,
+                    (edition_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT event_id, edition_id, edition_fingerprint, query_id, is_ood, has_error,
+                           calibrated_confidence, recorded_at
+                    FROM telemetry_events
+                    WHERE edition_id = ? AND edition_fingerprint = ?
+                    ORDER BY event_id DESC
+                    LIMIT ?
+                    """,
+                    (edition_id, str(edition_fingerprint), int(limit)),
+                ).fetchall()
             return [dict(r) for r in rows]
+
+    def count_stale_telemetry(self, edition_id: str, active_fingerprint: str) -> int:
+        """Count telemetry rows for an edition recorded under a superseded fingerprint revision."""
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM telemetry_events "
+                "WHERE edition_id = ? AND edition_fingerprint != ?",
+                (edition_id, str(active_fingerprint)),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def purge_stale_telemetry(self, edition_id: str, active_fingerprint: str) -> int:
+        """Delete telemetry rows that were recorded under an now-invalid fingerprint revision."""
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM telemetry_events WHERE edition_id = ? AND edition_fingerprint != ?",
+                (edition_id, str(active_fingerprint)),
+            )
+            return int(cursor.rowcount)
 
     def record_propagation_event(
         self,

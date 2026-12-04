@@ -33,7 +33,7 @@ class CacheLookupResult:
 
 @dataclass(frozen=True)
 class TelemetrySnapshot:
-    """Aggregated OOD and error telemetry metrics for a canary lexicon edition."""
+    """Aggregated OOD and error telemetry metrics for a canary lexicon edition revision."""
 
     edition_id: str
     sample_count: int
@@ -42,16 +42,24 @@ class TelemetrySnapshot:
     ood_rate: float
     error_rate: float
     avg_confidence: float
+    edition_fingerprint: str = ""
+    stale_sample_count: int = 0
+    ood_breach_probability: float = 0.0
+    error_breach_probability: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "edition_id": self.edition_id,
+            "edition_fingerprint": self.edition_fingerprint,
             "sample_count": self.sample_count,
             "ood_count": self.ood_count,
             "error_count": self.error_count,
             "ood_rate": round(self.ood_rate, 4),
             "error_rate": round(self.error_rate, 4),
             "avg_confidence": round(self.avg_confidence, 4),
+            "stale_sample_count": self.stale_sample_count,
+            "ood_breach_probability": round(self.ood_breach_probability, 4),
+            "error_breach_probability": round(self.error_breach_probability, 4),
         }
 
 
@@ -66,6 +74,7 @@ class RollbackDecision:
     invalidated_cache_rows: int
     reason: str
     telemetry: TelemetrySnapshot | None = None
+    fallback_lane: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +82,7 @@ class RollbackDecision:
             "edition_id": self.edition_id,
             "new_status": self.new_status,
             "fallback_edition_id": self.fallback_edition_id,
+            "fallback_lane": self.fallback_lane,
             "invalidated_cache_rows": self.invalidated_cache_rows,
             "reason": self.reason,
             "telemetry": self.telemetry.to_dict() if self.telemetry else None,

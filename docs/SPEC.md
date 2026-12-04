@@ -41,7 +41,7 @@
 
 ### 1.4 `telemetry_events`、`audit_receipts` 与 `propagation_events`
 
-- `telemetry_events`：记录每个词典版本的 `is_ood`、`has_error` 与 `calibrated_confidence`，供 `rollback_guard` 评估灰版健康度。
+- `telemetry_events`：记录每个词典版本的 `edition_fingerprint`、`is_ood`、`has_error` 与 `calibrated_confidence`，供 `rollback_guard` 评估灰版健康度。融断评估只认**当前生效指纹**的遥测；灰版修订换指纹后，旧指纹遥测被判为失效并在复审/回滚时清除，不得参与熔断投票（TRAP-58）。
 - `audit_receipts`：记录每次改写请求的 `receipt_id`、激活版本指纹、配置哈希、缓存命中态（`HIT` / `MISS` / `STALE_CONFIG_HASH` / `STALE_EDITION_FINGERPRINT`）、最终决策（`ACCEPT` / `OOD_REJECT`）及 32 位防篡改 `receipt_hash`。
 - `propagation_events`：记录每次词典发布、状态跃迁与回退操作触发的缓存失效行数与回退基线目标。
 
@@ -54,6 +54,7 @@
 | `POST /api/rewrite` | `{"raw_query", "tenant_id", "query_id", "timestamp", "force_edition_id?"}` | `200 {"receipt": {...}}` | `400` 校验失败 |
 | `GET /api/editions` | 无 | `200 {"editions": [...], "count": N}` | — |
 | `POST /api/editions/publish` | `{"edition_id", "status", "effective_start", "effective_end", "canary_ratio", "aliases", "expected_lock_version"}` | `201 {"edition": {...}}` | `409` 窗口重叠或乐观锁冲突 |
+| `POST /api/editions/promote` | `{"edition_id", "expected_lock_version?", "canary_ratio?", "notes?"}` | `200 {"promotion": {...}}` | `409` 乐观锁冲突或切换失败 |
 | `POST /api/editions/rollback` | `{"edition_id", "expected_lock_version", "reason?"}` | `200 {"rollback": {...}}` | `409` 乐观锁冲突 |
 | `POST /api/editions/evaluate-canary` | `{"edition_id"}` | `200 {"rollback": {...}}` | `400` 版本不存在 |
 | `GET /api/ledger` | `?limit=50` | `200 {"receipts": [...], "propagation_events": [...]}` | — |
@@ -65,4 +66,4 @@
 - `parser`：`max_query_chars`、`preserve_offset_map`、`strip_emoji_and_controls`、`default_clearance`。
 - `expander`：`beam_width`、`max_depth`、`length_penalty_alpha`、`min_step_gain`、`allow_cross_brand_hop`、`max_candidates`。
 - `scorer`：`temperature`、`ood_min_confidence`、`ood_max_entropy`、`ood_min_margin`、`logit_clamp_guard`。
-- `rollback_guard`：`max_ood_rate`、`max_error_rate`、`min_sample_window`、`cache_ttl_seconds`。
+- `rollback_guard`：`max_ood_rate`、`max_error_rate`、`min_sample_window`、`breach_probability_threshold`、`cache_ttl_seconds`。`breach_probability_threshold` 为小样本置信门限：仅当失败率越界**且** Jeffreys 后验 `P(真实率 > 阈值)` 达到该门限时才自动熔断，避免 4 样本内轻微越界造成误回滚；设为 `null` 可退化为纯阈值判断。

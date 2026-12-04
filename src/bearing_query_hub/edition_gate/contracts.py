@@ -64,6 +64,26 @@ class EditionRecord:
 
 
 @dataclass(frozen=True)
+class PromotionResult:
+    """Atomic canary-to-baseline handover: promoted edition plus retired overlapping baselines."""
+
+    promoted_edition: EditionRecord
+    retired_baseline_ids: tuple[str, ...]
+    previous_baseline_ids: tuple[str, ...]
+    invalidated_cache_rows: int
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "promoted_edition": self.promoted_edition.to_dict(),
+            "retired_baseline_ids": list(self.retired_baseline_ids),
+            "previous_baseline_ids": list(self.previous_baseline_ids),
+            "invalidated_cache_rows": self.invalidated_cache_rows,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
 class RouteDecision:
     """Deterministic traffic routing verdict selecting an active or canary lexicon edition."""
 

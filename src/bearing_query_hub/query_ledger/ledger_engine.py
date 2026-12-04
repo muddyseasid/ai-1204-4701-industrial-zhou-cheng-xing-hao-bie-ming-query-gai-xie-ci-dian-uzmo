@@ -73,6 +73,7 @@ def verify_ledger_state(
     cache_rows_by_edition: dict[str, list[dict[str, Any]]],
     current_config_hash: str,
     propagation_rows: list[dict[str, Any]],
+    telemetry_rows_by_edition: dict[str, list[dict[str, Any]]] | None = None,
 ) -> LedgerVerification:
     """Verify receipt tamper digests, active edition cache alignment, and rollback cleanliness."""
     tampered: list[str] = []
@@ -82,8 +83,10 @@ def verify_ledger_state(
 
     stale_cache_editions: list[str] = []
     rolled_back_leaks: list[str] = []
+    stale_telemetry_editions: list[str] = []
     active_ids: list[str] = []
     canary_ids: list[str] = []
+    telemetry_by_edition = telemetry_rows_by_edition or {}
 
     for ed in editions:
         ed_id = str(ed["edition_id"])
@@ -104,7 +107,22 @@ def verify_ledger_state(
                     stale_cache_editions.append(ed_id)
                     break
 
-    ok = not tampered and not stale_cache_editions and not rolled_back_leaks
+        # A live canary must not carry telemetry bound to a superseded fingerprint: such
+        # evidence would otherwise vote in the guardrail for rules it never observed.
+        # Non-canary editions legitimately have historical telemetry across status changes.
+        if status == "canary":
+            for event in telemetry_by_edition.get(ed_id, []):
+                event_fp = str(event.get("edition_fingerprint", ""))
+                if event_fp not in ("", fp):
+                    stale_telemetry_editions.append(ed_id)
+                    break
+
+    ok = (
+        not tampered
+        and not stale_cache_editions
+        and not rolled_back_leaks
+        and not stale_telemetry_editions
+    )
     return LedgerVerification(
         ok=ok,
         receipts_checked=len(receipt_rows),
@@ -114,6 +132,7 @@ def verify_ledger_state(
         propagation_event_count=len(propagation_rows),
         active_edition_ids=tuple(sorted(active_ids)),
         canary_edition_ids=tuple(sorted(canary_ids)),
+        stale_telemetry_editions=tuple(sorted(set(stale_telemetry_editions))),
     )
 
 

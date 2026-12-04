@@ -25,6 +25,7 @@
     "max_ood_rate": 0.35,
     "max_error_rate": 0.12,
     "min_sample_window": 4,
+    "breach_probability_threshold": 0.80,
     "cache_ttl_seconds": 3600
   }
 }

@@ -20,6 +20,7 @@ ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/rewrite", "summary": "Rewrite a bearing query under active/canary lexicon"},
     {"method": "GET", "path": "/api/editions", "summary": "List persisted lexicon editions and lock versions"},
     {"method": "POST", "path": "/api/editions/publish", "summary": "Publish or update a lexicon edition"},
+    {"method": "POST", "path": "/api/editions/promote", "summary": "Promote a healthy canary to baseline atomically"},
     {"method": "POST", "path": "/api/editions/rollback", "summary": "Roll back a lexicon edition and purge cache"},
     {"method": "POST", "path": "/api/editions/evaluate-canary", "summary": "Evaluate canary telemetry guardrails"},
     {"method": "GET", "path": "/api/ledger", "summary": "List recent rewrite execution receipts"},
@@ -90,6 +91,15 @@ def dispatch_request(
                 expected_lock_version=payload.get("expected_lock_version"),
             )
             return 201, {"edition": edition.to_dict()}
+
+        if verb == "POST" and path == "/api/editions/promote":
+            promotion = service.promote_canary(
+                edition_id=str(payload["edition_id"]),
+                expected_lock_version=payload.get("expected_lock_version"),
+                canary_ratio=float(payload.get("canary_ratio", 1.0)),
+                notes=str(payload.get("notes", "promoted_from_canary")),
+            )
+            return 200, {"promotion": promotion.to_dict()}
 
         if verb == "POST" and path == "/api/editions/rollback":
             decision = service.rollback_edition(

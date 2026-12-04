@@ -107,6 +107,37 @@ def assert_no_window_overlap(
             )
 
 
+def assert_single_live_edition_per_window(editions: list[EditionRecord]) -> None:
+    """Assert that within each exclusive tier no two editions overlap in half-open time.
+
+    Used as a post-condition around promotion/retirement to prove the handover never leaves
+    a window with two `active` editions (dual-active) or two overlapping `canary` editions.
+    """
+    for tier in sorted(EXCLUSIVE_WINDOW_TIERS):
+        tier_editions = [ed for ed in editions if ed.status == tier]
+        tier_editions.sort(key=lambda e: (e.window.start_dt, e.edition_id))
+        for left, right in zip(tier_editions, tier_editions[1:]):
+            if left.window.overlaps(right.window):
+                raise WindowOverlapError(
+                    f"Dual-{tier} conflict between {left.edition_id} "
+                    f"[{left.window.start_iso}, {left.window.end_iso}) and {right.edition_id} "
+                    f"[{right.window.start_iso}, {right.window.end_iso})"
+                )
+
+
+def validate_promotion_preconditions(edition_id: str, status: str, canary_ratio: float) -> None:
+    """Validate that an edition is eligible to be promoted to a full baseline."""
+    if status != "canary":
+        raise EditionValidationError(
+            f"Only canary editions can be promoted to active; {edition_id} is {status}"
+        )
+    ratio = float(canary_ratio)
+    if not (0.0 < ratio <= 1.0):
+        raise EditionValidationError(
+            f"Promoted active edition requires canary_ratio in (0.0, 1.0]; got {ratio}"
+        )
+
+
 def deterministic_canary_bucket(tenant_id: str, query_id: str, canary_edition_id: str) -> float:
     """Map (tenant_id, query_id, canary_edition_id) uniformly into [0.0, 1.0)."""
     seed = f"{tenant_id.strip()}|{query_id.strip()}|{canary_edition_id.strip()}".encode("utf-8")

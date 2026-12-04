@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from typing import Any
 
@@ -82,9 +83,20 @@ def validate_cache_record(
     )
 
 
-def summarize_telemetry(edition_id: str, events: list[dict[str, Any]]) -> TelemetrySnapshot:
-    """Aggregate recent telemetry records for canary rollback threshold evaluation."""
-    total = len(events)
+def summarize_telemetry(
+    edition_id: str,
+    events: list[dict[str, Any]],
+    edition_fingerprint: str = "",
+    stale_sample_count: int = 0,
+) -> TelemetrySnapshot:
+    """Aggregate only same-revision telemetry so a re-fingerprinted draft cannot inherit old evidence."""
+    # Defense in depth: even if a caller passes a mixed list, drop rows bound to another revision.
+    usable = [
+        e
+        for e in events
+        if edition_fingerprint == "" or str(e.get("edition_fingerprint", edition_fingerprint)) == edition_fingerprint
+    ]
+    total = len(usable)
     if total == 0:
         return TelemetrySnapshot(
             edition_id=edition_id,
@@ -94,10 +106,12 @@ def summarize_telemetry(edition_id: str, events: list[dict[str, Any]]) -> Teleme
             ood_rate=0.0,
             error_rate=0.0,
             avg_confidence=0.0,
+            edition_fingerprint=edition_fingerprint,
+            stale_sample_count=stale_sample_count,
         )
-    ood_count = sum(1 for e in events if bool(e.get("is_ood")))
-    error_count = sum(1 for e in events if bool(e.get("has_error")))
-    avg_conf = sum(float(e.get("calibrated_confidence", 0.0)) for e in events) / total
+    ood_count = sum(1 for e in usable if bool(e.get("is_ood")))
+    error_count = sum(1 for e in usable if bool(e.get("has_error")))
+    avg_conf = sum(float(e.get("calibrated_confidence", 0.0)) for e in usable) / total
     return TelemetrySnapshot(
         edition_id=edition_id,
         sample_count=total,
@@ -106,7 +120,52 @@ def summarize_telemetry(edition_id: str, events: list[dict[str, Any]]) -> Teleme
         ood_rate=ood_count / total,
         error_rate=error_count / total,
         avg_confidence=avg_conf,
+        edition_fingerprint=edition_fingerprint,
+        stale_sample_count=stale_sample_count,
     )
+
+
+def posterior_breach_probability(failures: int, total: int, threshold: float) -> float:
+    """Return P(true rate > threshold) under a Jeffreys Beta(x+1/2, n-x+1/2) posterior.
+
+    This turns a tiny canary sample into a probability instead of a raw point estimate:
+    a 2-of-4 failure streak is not enough on its own to justify an automatic rollback,
+    while a sustained breach over a real sample converges to ~1.0. Integration is done in
+    log space on a fine grid so it stays finite and stable for large n.
+    """
+    if total <= 0:
+        return 0.0
+    x = max(0, min(int(failures), int(total)))
+    n = int(total)
+    a = x + 0.5
+    b = n - x + 0.5
+    limit = min(1.0, max(1e-9, float(threshold)))
+    if limit >= 1.0:
+        return 0.0
+    # log-pdf of Beta(a, b) on a uniform grid, with normalisation folded out via a common shift.
+    steps = 8192
+    shift = None
+    terms: list[tuple[float, float]] = []
+    for idx in range(steps + 1):
+        t = (idx + 0.5) / (steps + 1)
+        log_density = (a - 1.0) * math.log(t) + (b - 1.0) * math.log1p(-t)
+        if shift is None or log_density > shift:
+            shift = log_density
+        terms.append((t, log_density))
+    if shift is None:
+        return 0.0
+    weight_total = 0.0
+    weight_above = 0.0
+    step = 1.0 / (steps + 1)
+    for t, log_density in terms:
+        weight = math.exp(log_density - shift) * step
+        weight_total += weight
+        if t > limit:
+            weight_above += weight
+    if weight_total <= 0.0:
+        return 0.0
+    probability = weight_above / weight_total
+    return min(1.0, max(0.0, probability))
 
 
 def should_trigger_rollback(
@@ -114,15 +173,40 @@ def should_trigger_rollback(
     min_sample_window: int,
     max_ood_rate: float,
     max_error_rate: float,
+    breach_probability_threshold: float | None = None,
 ) -> tuple[bool, str]:
-    """Decide whether a canary edition breached OOD or error budget thresholds."""
+    """Decide whether a canary edition breached OOD or error budget thresholds.
+
+    Two guards combine to avoid both premature and delayed rollbacks:
+    * Below ``min_sample_window`` there is never enough evidence to auto-rollback.
+    * At or above it, a raw rate must exceed the budget. When a probability threshold is
+      supplied, the posterior probability that the true rate exceeds the budget must also
+      reach it, so a marginal overrun on a handful of samples does not trigger a false
+      rollback while a sustained breach across a real sample does.
+    """
     if snapshot.sample_count < min_sample_window:
         return False, f"insufficient_samples_{snapshot.sample_count}_lt_{min_sample_window}"
-    reasons: list[str] = []
-    if snapshot.ood_rate > max_ood_rate:
-        reasons.append(f"ood_rate_{snapshot.ood_rate:.2f}_gt_{max_ood_rate:.2f}")
-    if snapshot.error_rate > max_error_rate:
-        reasons.append(f"error_rate_{snapshot.error_rate:.2f}_gt_{max_error_rate:.2f}")
-    if reasons:
-        return True, ";".join(reasons)
+    verdicts: dict[str, bool] = {}
+    details: list[str] = []
+    for label, failures, rate, budget in (
+        ("ood", snapshot.ood_count, snapshot.ood_rate, max_ood_rate),
+        ("error", snapshot.error_count, snapshot.error_rate, max_error_rate),
+    ):
+        if rate <= budget:
+            verdicts[label] = False
+            continue
+        if breach_probability_threshold is None:
+            verdicts[label] = True
+            details.append(f"{label}_rate_{rate:.2f}_gt_{budget:.2f}")
+            continue
+        probability = posterior_breach_probability(failures, snapshot.sample_count, budget)
+        confirmed = probability >= breach_probability_threshold
+        verdicts[label] = confirmed
+        suffix = "confirmed" if confirmed else f"below_p_threshold_{breach_probability_threshold:.2f}"
+        details.append(f"{label}_rate_{rate:.2f}_gt_{budget:.2f}_p_{probability:.2f}_{suffix}")
+    if verdicts.get("ood") or verdicts.get("error"):
+        confirmed_details = [d for d in details if d.endswith("_confirmed")]
+        return True, ";".join(confirmed_details or details)
+    if details:
+        return False, ";".join(details)
     return False, "healthy_within_guardrails"
